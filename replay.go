@@ -17,17 +17,22 @@ package dvr
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
+	"sync"
 )
 
 // DefaultMatcher matches an incoming request (left) against an unconsumed
@@ -123,10 +128,17 @@ func (r *Recorder) loadForReplay() error {
 	}
 	defer func() { _ = gz.Close() }()
 
+	type indexedEntry struct {
+		seq    int
+		hasSeq bool
+		order  int
+		rr     *RequestResponse
+	}
+
 	tr := tar.NewReader(gz)
-	var entries []*RequestResponse
-	for {
-		_, err := tr.Next()
+	var indexed []indexedEntry
+	for order := 0; ; order++ {
+		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -143,9 +155,27 @@ func (r *Recorder) loadForReplay() error {
 		if err != nil {
 			return err
 		}
-		entries = append(entries, rr)
+
+		seq, seqErr := strconv.Atoi(hdr.Name)
+		indexed = append(indexed, indexedEntry{
+			seq:    seq,
+			hasSeq: seqErr == nil,
+			order:  order,
+			rr:     rr,
+		})
 	}
 
+	slices.SortStableFunc(indexed, func(a, b indexedEntry) int {
+		if a.hasSeq && b.hasSeq {
+			return cmp.Compare(a.seq, b.seq)
+		}
+		return cmp.Compare(a.order, b.order)
+	})
+
+	entries := make([]*RequestResponse, len(indexed))
+	for i, item := range indexed {
+		entries[i] = item.rr
+	}
 	r.entries = entries
 	return nil
 }
@@ -157,15 +187,17 @@ func (r *Recorder) replay(req *http.Request) (*http.Response, error) {
 
 	var reqBuf bytes.Buffer
 	var reqBodyErr error
-	if req.Body != nil {
+	if req.Body != nil && req.Body != http.NoBody {
 		_, reqBodyErr = io.Copy(&reqBuf, req.Body)
+	}
+	if req.Body != nil {
 		_ = req.Body.Close()
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.closed {
+	if r.closed || r.closing {
 		return nil, ErrClosed
 	}
 
@@ -208,26 +240,71 @@ func (r *Recorder) replay(req *http.Request) (*http.Response, error) {
 	} else {
 		resp.Header = make(http.Header)
 	}
-	if rrMatch.Response.Trailer != nil {
-		resp.Trailer = rrMatch.Response.Trailer.Clone()
-	}
 	resp.Request = req
-	resp.Body = &bodyReader{
-		data: rrMatch.ResponseBody,
-		err:  rrMatch.ResponseBodyError,
+
+	finalTrailers := rrMatch.Response.Trailer.Clone()
+	var populateTrailers func()
+	if rrMatch.hasAnnouncedTrailers {
+		if len(rrMatch.announcedTrailerKeys) > 0 {
+			resp.Trailer = make(http.Header, len(rrMatch.announcedTrailerKeys))
+			for _, k := range rrMatch.announcedTrailerKeys {
+				resp.Trailer[k] = nil
+			}
+		} else {
+			resp.Trailer = nil
+		}
+		var trailerOnce sync.Once
+		populateTrailers = func() {
+			trailerOnce.Do(func() {
+				if len(finalTrailers) == 0 {
+					return
+				}
+				if resp.Trailer == nil {
+					resp.Trailer = finalTrailers.Clone()
+					return
+				}
+				maps.Copy(resp.Trailer, finalTrailers.Clone())
+			})
+		}
+	} else {
+		resp.Trailer = finalTrailers
+	}
+
+	if rrMatch.writable {
+		resp.Body = newReplayReadWriteCloser(
+			req.Context(),
+			rrMatch.streamChunks,
+			rrMatch.ResponseBody,
+			rrMatch.ResponseBodyError,
+			populateTrailers,
+		)
+	} else {
+		resp.Body = &bodyReader{
+			data:     rrMatch.ResponseBody,
+			err:      rrMatch.ResponseBodyError,
+			onFinish: populateTrailers,
+		}
 	}
 
 	return resp, rrMatch.Error
 }
 
 type bodyReader struct {
-	offset int
-	data   []byte
-	err    error
+	offset   int
+	data     []byte
+	err      error
+	onFinish func()
+}
+
+func (b *bodyReader) finish() {
+	if b.onFinish != nil {
+		b.onFinish()
+	}
 }
 
 func (b *bodyReader) Read(p []byte) (int, error) {
 	if b.offset >= len(b.data) {
+		b.finish()
 		if b.err == nil {
 			return 0, io.EOF
 		}
@@ -248,9 +325,194 @@ func (b *bodyReader) WriteTo(w io.Writer) (int64, error) {
 			return total, err
 		}
 	}
+	if b.offset >= len(b.data) {
+		b.finish()
+	}
 	return total, b.err
 }
 
 func (b *bodyReader) Close() error {
+	b.finish()
+	return nil
+}
+
+type replayReadChunk struct {
+	data            []byte
+	err             error
+	afterWriteBytes int64
+}
+
+type replayWriteChunk struct {
+	data []byte
+	err  error
+}
+
+type replayReadWriteCloser struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	onFinish func()
+	stopCtx  func() bool
+
+	readChunks   []replayReadChunk
+	readIdx      int
+	readOffset   int
+	writeChunks  []replayWriteChunk
+	writeIdx     int
+	writeOffset  int
+	writtenBytes int64
+
+	closed  bool
+	ctxDone bool
+	ctxErr  error
+}
+
+var _ io.ReadWriteCloser = (*replayReadWriteCloser)(nil)
+
+func newReplayReadWriteCloser(
+	ctx context.Context,
+	chunks []gobStreamChunk,
+	fallbackBody []byte,
+	fallbackErr error,
+	onFinish func(),
+) *replayReadWriteCloser {
+	s := &replayReadWriteCloser{
+		onFinish: onFinish,
+	}
+	s.cond = sync.NewCond(&s.mu)
+
+	for _, c := range chunks {
+		switch c.Direction {
+		case streamDirRead:
+			s.readChunks = append(s.readChunks, replayReadChunk{
+				data:            bytes.Clone(c.Data),
+				err:             c.Error.Error,
+				afterWriteBytes: c.AfterWriteBytes,
+			})
+		case streamDirWrite:
+			s.writeChunks = append(s.writeChunks, replayWriteChunk{
+				data: bytes.Clone(c.Data),
+				err:  c.Error.Error,
+			})
+		}
+	}
+	if len(chunks) == 0 && (len(fallbackBody) > 0 || fallbackErr != nil) {
+		s.readChunks = []replayReadChunk{{
+			data: bytes.Clone(fallbackBody),
+			err:  fallbackErr,
+		}}
+	}
+
+	if ctx != nil {
+		s.stopCtx = context.AfterFunc(ctx, func() {
+			s.mu.Lock()
+			s.ctxDone = true
+			s.ctxErr = ctx.Err()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+	}
+
+	return s
+}
+
+func (s *replayReadWriteCloser) finish() {
+	if s.onFinish != nil {
+		s.onFinish()
+	}
+}
+
+func (s *replayReadWriteCloser) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if s.readIdx >= len(s.readChunks) {
+		s.mu.Unlock()
+		s.finish()
+		return 0, io.EOF
+	}
+
+	cur := &s.readChunks[s.readIdx]
+	for s.writtenBytes < cur.afterWriteBytes && !s.closed && !s.ctxDone {
+		s.cond.Wait()
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if s.ctxDone {
+		err := s.ctxErr
+		s.mu.Unlock()
+		return 0, err
+	}
+
+	n := copy(p, cur.data[s.readOffset:])
+	s.readOffset += n
+	if s.readOffset >= len(cur.data) {
+		err := cur.err
+		s.readIdx++
+		s.readOffset = 0
+		done := s.readIdx >= len(s.readChunks) || errors.Is(err, io.EOF)
+		s.mu.Unlock()
+		if done {
+			s.finish()
+		}
+		return n, err
+	}
+
+	s.mu.Unlock()
+	return n, nil
+}
+
+func (s *replayReadWriteCloser) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+
+	written := 0
+	for written < len(p) && s.writeIdx < len(s.writeChunks) {
+		wc := &s.writeChunks[s.writeIdx]
+		avail := len(wc.data) - s.writeOffset
+		take := min(len(p)-written, avail)
+		written += take
+		s.writeOffset += take
+		s.writtenBytes += int64(take)
+
+		if s.writeOffset >= len(wc.data) {
+			wErr := wc.err
+			s.writeIdx++
+			s.writeOffset = 0
+			if wErr != nil {
+				s.cond.Broadcast()
+				s.mu.Unlock()
+				return written, wErr
+			}
+		}
+	}
+
+	if written < len(p) {
+		rem := len(p) - written
+		s.writtenBytes += int64(rem)
+		written = len(p)
+	}
+
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	return written, nil
+}
+
+func (s *replayReadWriteCloser) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	if s.stopCtx != nil {
+		s.stopCtx()
+	}
+	s.finish()
 	return nil
 }

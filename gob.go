@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"sync"
 )
 
@@ -202,6 +203,7 @@ type gobTLSState struct {
 	TLSUnique                   []byte
 	ECHAccepted                 bool
 	HelloRetryRequest           bool
+	LocalCertificate            [][]byte
 }
 
 func newGobTLSState(cs *tls.ConnectionState) *gobTLSState {
@@ -222,6 +224,7 @@ func newGobTLSState(cs *tls.ConnectionState) *gobTLSState {
 		TLSUnique:                   cs.TLSUnique,
 		ECHAccepted:                 cs.ECHAccepted,
 		HelloRetryRequest:           cs.HelloRetryRequest,
+		LocalCertificate:            getLocalCertificate(cs),
 	}
 
 	if len(cs.PeerCertificates) > 0 {
@@ -267,6 +270,7 @@ func (s *gobTLSState) toTLSConnectionState() (*tls.ConnectionState, error) {
 		ECHAccepted:                 s.ECHAccepted,
 		HelloRetryRequest:           s.HelloRetryRequest,
 	}
+	setLocalCertificate(cs, s.LocalCertificate)
 
 	if len(s.PeerCertificates) > 0 {
 		cs.PeerCertificates = make([]*x509.Certificate, len(s.PeerCertificates))
@@ -300,6 +304,36 @@ func (s *gobTLSState) toTLSConnectionState() (*tls.ConnectionState, error) {
 	}
 
 	return cs, nil
+}
+
+type streamDirection uint8
+
+const (
+	streamDirRead streamDirection = iota + 1
+	streamDirWrite
+)
+
+type gobStreamChunk struct {
+	Direction       streamDirection
+	Data            []byte
+	AfterWriteBytes int64
+	Error           gobError
+}
+
+func cloneStreamChunks(chunks []gobStreamChunk) []gobStreamChunk {
+	if len(chunks) == 0 {
+		return nil
+	}
+	out := make([]gobStreamChunk, len(chunks))
+	for i, c := range chunks {
+		out[i] = gobStreamChunk{
+			Direction:       c.Direction,
+			Data:            bytes.Clone(c.Data),
+			AfterWriteBytes: c.AfterWriteBytes,
+			Error:           c.Error,
+		}
+	}
+	return out
 }
 
 type gobRequest struct {
@@ -340,14 +374,14 @@ func newGobRequest(req *http.Request) *gobRequest {
 		Proto:            req.Proto,
 		ProtoMajor:       req.ProtoMajor,
 		ProtoMinor:       req.ProtoMinor,
-		Header:           req.Header,
+		Header:           req.Header.Clone(),
 		ContentLength:    req.ContentLength,
-		TransferEncoding: req.TransferEncoding,
+		TransferEncoding: slices.Clone(req.TransferEncoding),
 		Close:            req.Close,
 		Host:             req.Host,
 		Form:             req.Form,
 		PostForm:         req.PostForm,
-		Trailer:          req.Trailer,
+		Trailer:          req.Trailer.Clone(),
 		RemoteAddr:       req.RemoteAddr,
 		RequestURI:       req.RequestURI,
 		TLS:              newGobTLSState(req.TLS),
@@ -355,21 +389,25 @@ func newGobRequest(req *http.Request) *gobRequest {
 }
 
 type gobResponse struct {
-	Status           string
-	StatusCode       int
-	Proto            string
-	ProtoMajor       int
-	ProtoMinor       int
-	Header           http.Header
-	ContentLength    int64
-	TransferEncoding []string
-	Close            bool
-	Uncompressed     bool
-	Trailer          http.Header
-	TLS              *gobTLSState
+	Status               string
+	StatusCode           int
+	Proto                string
+	ProtoMajor           int
+	ProtoMinor           int
+	Header               http.Header
+	ContentLength        int64
+	TransferEncoding     []string
+	Close                bool
+	Uncompressed         bool
+	Trailer              http.Header
+	HasAnnouncedTrailers bool
+	AnnouncedTrailerKeys []string
+	TLS                  *gobTLSState
 
-	Body  []byte
-	Error gobError
+	Body         []byte
+	Error        gobError
+	Writable     bool
+	StreamChunks []gobStreamChunk
 }
 
 func newGobResponse(resp *http.Response) *gobResponse {
@@ -383,12 +421,12 @@ func newGobResponse(resp *http.Response) *gobResponse {
 		Proto:            resp.Proto,
 		ProtoMajor:       resp.ProtoMajor,
 		ProtoMinor:       resp.ProtoMinor,
-		Header:           resp.Header,
+		Header:           resp.Header.Clone(),
 		ContentLength:    resp.ContentLength,
-		TransferEncoding: resp.TransferEncoding,
+		TransferEncoding: slices.Clone(resp.TransferEncoding),
 		Close:            resp.Close,
 		Uncompressed:     resp.Uncompressed,
-		Trailer:          resp.Trailer,
+		Trailer:          resp.Trailer.Clone(),
 		TLS:              newGobTLSState(resp.TLS),
 	}
 }
@@ -463,6 +501,11 @@ func (g *gobQuery) toRequestResponse() (*RequestResponse, error) {
 		}
 		rr.ResponseBody = g.Response.Body
 		rr.ResponseBodyError = g.Response.Error.Error
+		rr.hasAnnouncedTrailers = g.Response.HasAnnouncedTrailers
+		rr.announcedTrailerKeys = slices.Clone(g.Response.AnnouncedTrailerKeys)
+		rr.writable = g.Response.Writable
+		rr.streamChunks = cloneStreamChunks(g.Response.StreamChunks)
+		rr.origResponseBody = bytes.Clone(g.Response.Body)
 	}
 
 	return rr, nil

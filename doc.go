@@ -39,6 +39,11 @@
 // Sensitive request data (such as credentials) can be scrubbed before saving to
 // disk using [WithObfuscator] and helpers such as [BasicAuthObfuscator].
 //
+// Streaming response bodies, HTTP/1.1 and HTTP/2 trailers (both declared and
+// undeclared), TLS connection metadata, and `101 Switching Protocols`
+// bidirectional [io.ReadWriteCloser] upgrades are preserved across record and
+// replay.
+//
 // Common standard library errors and sentinel errors (such as [io.EOF],
 // [io.ErrUnexpectedEOF], [context.Canceled], and [context.DeadlineExceeded])
 // are preserved across record and replay. Additional concrete error types can

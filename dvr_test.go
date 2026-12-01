@@ -15,6 +15,7 @@
 package dvr
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -27,6 +28,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/liquidgecka/testlib"
@@ -685,4 +687,453 @@ func TestModeString(t *testing.T) {
 	T.Equal(ModeRecord.String(), "record")
 	T.Equal(ModeReplay.String(), "replay")
 	T.Equal(Mode(42).String(), "Mode(42)")
+}
+
+type dynamicTrailerReader struct {
+	data    []byte
+	offset  int
+	trailer http.Header
+	key     string
+	val     string
+}
+
+func (r *dynamicTrailerReader) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		r.trailer.Set(r.key, r.val)
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func TestTrailersHTTP1AndHTTP2(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/unannounced":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("h2-or-h1-body"))
+			// Force chunked transfer encoding on HTTP/1.1 so unannounced
+			// trailers can be written after the body.
+			_ = http.NewResponseController(w).Flush()
+			w.Header().Set(http.TrailerPrefix+"X-Grpc-Status", "0")
+			w.Header().Set(http.TrailerPrefix+"X-Unannounced", "secret-val")
+		case "/mixed":
+			w.Header().Add("Trailer", "X-Announced")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("mixed-body"))
+			w.Header().Set("X-Announced", "announced-val")
+			w.Header().Set(http.TrailerPrefix+"X-Unannounced", "unannounced-val")
+		case "/req-trailer":
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "%s:%s", body, r.Trailer.Get("X-Client-Sig"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	for _, proto := range []struct {
+		name  string
+		http2 bool
+	}{
+		{name: "http1", http2: false},
+		{name: "http2", http2: true},
+	} {
+		t.Run(proto.name, func(t *testing.T) {
+			subT := testlib.NewT(t)
+			defer subT.Finish()
+
+			srv := httptest.NewUnstartedServer(handler)
+			srv.EnableHTTP2 = proto.http2
+			if proto.http2 {
+				srv.StartTLS()
+			} else {
+				srv.Start()
+			}
+			defer srv.Close()
+
+			archivePath := filepath.Join(t.TempDir(), "trailers.dvr")
+			ctx := t.Context()
+
+			exercise := func(client *http.Client) {
+				// 1. Unannounced trailers only: nil before EOF, populated after EOF.
+				req1, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/unannounced", nil)
+				subT.ExpectSuccess(err)
+				resp1, err := client.Do(req1)
+				subT.ExpectSuccess(err)
+				subT.Equal(len(resp1.Trailer), 0)
+				b1, err := io.ReadAll(resp1.Body)
+				subT.ExpectSuccess(err)
+				subT.ExpectSuccess(resp1.Body.Close())
+				subT.Equal(string(b1), "h2-or-h1-body")
+				subT.Equal(resp1.Trailer.Get("X-Grpc-Status"), "0")
+				subT.Equal(resp1.Trailer.Get("X-Unannounced"), "secret-val")
+
+				// 2. Mixed announced + unannounced trailers.
+				req2, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/mixed", nil)
+				subT.ExpectSuccess(err)
+				resp2, err := client.Do(req2)
+				subT.ExpectSuccess(err)
+				subT.Equal(resp2.Trailer, http.Header{"X-Announced": nil})
+				b2, err := io.ReadAll(resp2.Body)
+				subT.ExpectSuccess(err)
+				subT.ExpectSuccess(resp2.Body.Close())
+				subT.Equal(string(b2), "mixed-body")
+				subT.Equal(resp2.Trailer.Get("X-Announced"), "announced-val")
+				subT.Equal(resp2.Trailer.Get("X-Unannounced"), "unannounced-val")
+
+				// 3. Dynamic client request trailers populated during Body.Read.
+				reqTrailer := http.Header{"X-Client-Sig": nil}
+				reqBody := &dynamicTrailerReader{
+					data:    []byte("payload"),
+					trailer: reqTrailer,
+					key:     "X-Client-Sig",
+					val:     "sig-abc",
+				}
+				req3, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/req-trailer", reqBody)
+				subT.ExpectSuccess(err)
+				req3.ContentLength = -1
+				req3.Trailer = reqTrailer
+				resp3, err := client.Do(req3)
+				subT.ExpectSuccess(err)
+				b3, err := io.ReadAll(resp3.Body)
+				subT.ExpectSuccess(err)
+				subT.ExpectSuccess(resp3.Body.Close())
+				subT.Equal(string(b3), "payload:sig-abc")
+			}
+
+			rec, err := New(
+				WithMode(ModeRecord),
+				WithFile(archivePath),
+				WithTransport(srv.Client().Transport),
+			)
+			subT.ExpectSuccess(err)
+			exercise(rec.Client())
+			subT.ExpectSuccess(rec.Close())
+
+			srv.Close()
+
+			rep, err := New(
+				WithMode(ModeReplay),
+				WithFile(archivePath),
+			)
+			subT.ExpectSuccess(err)
+			defer func() {
+				subT.ExpectSuccess(rep.Close())
+			}()
+			exercise(rep.Client())
+		})
+	}
+}
+
+func TestUnboundedStreamRecordAndReplay(t *testing.T) {
+	T := testlib.NewT(t)
+	defer T.Finish()
+
+	var counter atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse":
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			for i := 0; ; i++ {
+				if _, err := fmt.Fprintf(w, "data: event-%d\n", i); err != nil {
+					return
+				}
+				flusher.Flush()
+				select {
+				case <-r.Context().Done():
+					return
+				default:
+				}
+			}
+		case "/counter":
+			n := counter.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "call-%d", n)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	archivePath := filepath.Join(t.TempDir(), "stream.dvr")
+	ctx := t.Context()
+
+	rec, err := New(
+		WithMode(ModeRecord),
+		WithFile(archivePath),
+		WithTransport(srv.Client().Transport),
+	)
+	T.ExpectSuccess(err)
+
+	// Read 3 events from an infinite SSE stream and close early.
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/sse", nil)
+	T.ExpectSuccess(err)
+	sseResp, err := rec.Client().Do(sseReq)
+	T.ExpectSuccess(err)
+	_, isWritable := sseResp.Body.(io.Writer)
+	T.Equal(isWritable, false)
+
+	br := bufio.NewReader(sseResp.Body)
+	var recordedLines []string
+	for range 3 {
+		line, readErr := br.ReadString('\n')
+		T.ExpectSuccess(readErr)
+		recordedLines = append(recordedLines, line)
+	}
+	T.ExpectSuccess(sseResp.Body.Close())
+	T.Equal(recordedLines, []string{"data: event-0\n", "data: event-1\n", "data: event-2\n"})
+
+	// Overlapping responses closed in reverse order still replay in RoundTrip order.
+	cReq1, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/counter", nil)
+	T.ExpectSuccess(err)
+	cResp1, err := rec.Client().Do(cReq1)
+	T.ExpectSuccess(err)
+
+	cReq2, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/counter", nil)
+	T.ExpectSuccess(err)
+	cResp2, err := rec.Client().Do(cReq2)
+	T.ExpectSuccess(err)
+
+	// Close cResp2 before cResp1, and leave cResp1 open until rec.Close() flushes it.
+	cBody2, err := io.ReadAll(cResp2.Body)
+	T.ExpectSuccess(err)
+	T.ExpectSuccess(cResp2.Body.Close())
+	T.Equal(string(cBody2), "call-2")
+
+	cBody1, err := io.ReadAll(cResp1.Body)
+	T.ExpectSuccess(err)
+	T.Equal(string(cBody1), "call-1")
+
+	T.ExpectSuccess(rec.Close())
+	T.ExpectSuccess(cResp1.Body.Close())
+
+	srv.Close()
+
+	rep, err := New(
+		WithMode(ModeReplay),
+		WithFile(archivePath),
+	)
+	T.ExpectSuccess(err)
+	defer func() {
+		T.ExpectSuccess(rep.Close())
+	}()
+
+	repSSEReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/sse", nil)
+	T.ExpectSuccess(err)
+	repSSEResp, err := rep.Client().Do(repSSEReq)
+	T.ExpectSuccess(err)
+	_, repWritable := repSSEResp.Body.(io.Writer)
+	T.Equal(repWritable, false)
+
+	repBR := bufio.NewReader(repSSEResp.Body)
+	var replayedLines []string
+	for range 3 {
+		line, readErr := repBR.ReadString('\n')
+		T.ExpectSuccess(readErr)
+		replayedLines = append(replayedLines, line)
+	}
+	T.ExpectSuccess(repSSEResp.Body.Close())
+	T.Equal(replayedLines, recordedLines)
+
+	for _, want := range []string{"call-1", "call-2"} {
+		rReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/counter", nil)
+		T.ExpectSuccess(reqErr)
+		rResp, doErr := rep.Client().Do(rReq)
+		T.ExpectSuccess(doErr)
+		got, readErr := io.ReadAll(rResp.Body)
+		T.ExpectSuccess(readErr)
+		T.ExpectSuccess(rResp.Body.Close())
+		T.Equal(string(got), want)
+	}
+}
+
+func TestSwitchingProtocols101RecordAndReplay(t *testing.T) {
+	T := testlib.NewT(t)
+	defer T.Finish()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		conn, bufrw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		_, _ = bufrw.WriteString(
+			"HTTP/1.1 101 Switching Protocols\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Upgrade: dvr-echo\r\n\r\n" +
+				"server-ready\n",
+		)
+		_ = bufrw.Flush()
+
+		scanner := bufio.NewScanner(bufrw)
+		for scanner.Scan() {
+			msg := scanner.Text()
+			if msg == "quit" {
+				_, _ = bufrw.WriteString("bye\n")
+				_ = bufrw.Flush()
+				return
+			}
+			_, _ = fmt.Fprintf(bufrw, "ACK:%s\n", strings.ToUpper(msg))
+			_ = bufrw.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	archivePath := filepath.Join(t.TempDir(), "upgrade101.dvr")
+	ctx := t.Context()
+
+	runUpgradeSession := func(client *http.Client) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/ws", nil)
+		T.ExpectSuccess(err)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "dvr-echo")
+		req.SetBasicAuth("secret-user", "secret-pass")
+
+		resp, err := client.Do(req)
+		T.ExpectSuccess(err)
+		defer func() {
+			T.ExpectSuccess(resp.Body.Close())
+		}()
+
+		T.Equal(resp.StatusCode, http.StatusSwitchingProtocols)
+		rwc, ok := resp.Body.(io.ReadWriteCloser)
+		T.Equal(ok, true)
+
+		// Run a concurrent reader goroutine (like WebSocket clients do) to
+		// verify server replies wait for the corresponding client writes.
+		linesCh := make(chan string, 8)
+		readErrCh := make(chan error, 1)
+		go func() {
+			sc := bufio.NewScanner(rwc)
+			for sc.Scan() {
+				linesCh <- sc.Text()
+			}
+			readErrCh <- sc.Err()
+			close(linesCh)
+		}()
+
+		T.Equal(<-linesCh, "server-ready")
+
+		_, err = io.WriteString(rwc, "hello\n")
+		T.ExpectSuccess(err)
+		T.Equal(<-linesCh, "ACK:HELLO")
+
+		_, err = io.WriteString(rwc, "world\n")
+		T.ExpectSuccess(err)
+		T.Equal(<-linesCh, "ACK:WORLD")
+
+		_, err = io.WriteString(rwc, "quit\n")
+		T.ExpectSuccess(err)
+		T.Equal(<-linesCh, "bye")
+
+		for range linesCh {
+		}
+		T.ExpectSuccess(<-readErrCh)
+	}
+
+	rec, err := New(
+		WithMode(ModeRecord),
+		WithFile(archivePath),
+		WithTransport(srv.Client().Transport),
+		WithObfuscator(BasicAuthObfuscator("secret-user", "secret-pass")),
+	)
+	T.ExpectSuccess(err)
+	runUpgradeSession(rec.Client())
+	T.ExpectSuccess(rec.Close())
+
+	srv.Close()
+
+	rep, err := New(
+		WithMode(ModeReplay),
+		WithFile(archivePath),
+	)
+	T.ExpectSuccess(err)
+	defer func() {
+		T.ExpectSuccess(rep.Close())
+	}()
+	runUpgradeSession(rep.Client())
+
+	// Also verify context cancellation unblocks a waiting upgraded Read cleanly.
+	cancelArchive := filepath.Join(t.TempDir(), "upgrade-cancel.dvr")
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, bufrw, hijackErr := hj.Hijack()
+		if hijackErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: dvr-echo\r\n\r\n")
+		_ = bufrw.Flush()
+		sc := bufio.NewScanner(bufrw)
+		if sc.Scan() {
+			_, _ = fmt.Fprintf(bufrw, "GOT:%s\n", sc.Text())
+			_ = bufrw.Flush()
+		}
+	}))
+	defer srv2.Close()
+
+	rec2, err := New(WithMode(ModeRecord), WithFile(cancelArchive), WithTransport(srv2.Client().Transport))
+	T.ExpectSuccess(err)
+	uReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv2.URL+"/ws", nil)
+	T.ExpectSuccess(err)
+	uReq.Header.Set("Connection", "Upgrade")
+	uReq.Header.Set("Upgrade", "dvr-echo")
+	uResp, err := rec2.Client().Do(uReq)
+	T.ExpectSuccess(err)
+	uRWC, ok := uResp.Body.(io.ReadWriteCloser)
+	T.Equal(ok, true)
+	_, err = io.WriteString(uRWC, "ping\n")
+	T.ExpectSuccess(err)
+	gotBytes, err := io.ReadAll(uRWC)
+	T.ExpectSuccess(err)
+	T.Equal(string(gotBytes), "GOT:ping\n")
+	T.ExpectSuccess(uResp.Body.Close())
+	T.ExpectSuccess(rec2.Close())
+	srv2.Close()
+
+	rep2, err := New(WithMode(ModeReplay), WithFile(cancelArchive))
+	T.ExpectSuccess(err)
+	defer func() {
+		T.ExpectSuccess(rep2.Close())
+	}()
+
+	cCtx, cancel := context.WithCancel(ctx)
+	rReq, err := http.NewRequestWithContext(cCtx, http.MethodGet, srv2.URL+"/ws", nil)
+	T.ExpectSuccess(err)
+	rReq.Header.Set("Connection", "Upgrade")
+	rReq.Header.Set("Upgrade", "dvr-echo")
+	rResp, err := rep2.Client().Do(rReq)
+	T.ExpectSuccess(err)
+	defer func() {
+		T.ExpectSuccess(rResp.Body.Close())
+	}()
+
+	// Calling Read without writing "ping\n" waits until cCtx is canceled.
+	go func() {
+		cancel()
+	}()
+	var scratch [16]byte
+	_, err = rResp.Body.Read(scratch[:])
+	T.Equal(errors.Is(err, context.Canceled), true)
 }

@@ -155,6 +155,12 @@ type RequestResponse struct {
 	// UserData holds arbitrary state attached by a [MatchFunc] (for example,
 	// marking an entry as already consumed).
 	UserData any
+
+	hasAnnouncedTrailers bool
+	announcedTrailerKeys []string
+	writable             bool
+	streamChunks         []gobStreamChunk
+	origResponseBody     []byte
 }
 
 // MatchFunc reports whether an incoming request (left) matches a recorded
@@ -226,13 +232,16 @@ type Recorder struct {
 	matcher    MatchFunc
 	obfuscator ObfuscateFunc
 
-	mu          sync.Mutex
-	closed      bool
-	file        *os.File
-	gzipWriter  *gzip.Writer
-	tarWriter   *tar.Writer
-	writerCount int
-	entries     []*RequestResponse
+	closeMu       sync.Mutex
+	mu            sync.Mutex
+	closing       bool
+	closed        bool
+	file          *os.File
+	gzipWriter    *gzip.Writer
+	tarWriter     *tar.Writer
+	writerCount   int
+	activeStreams map[int]io.Closer
+	entries       []*RequestResponse
 }
 
 var (
@@ -332,7 +341,7 @@ func (r *Recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	r.mu.Lock()
-	closed := r.closed
+	closed := r.closed || r.closing
 	r.mu.Unlock()
 	if closed {
 		return nil, ErrClosed
@@ -351,15 +360,36 @@ func (r *Recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 // Close flushes and closes any underlying archive writers and files. Close is
 // safe for concurrent use and is idempotent.
 func (r *Recorder) Close() error {
+	r.closeMu.Lock()
+	defer r.closeMu.Unlock()
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closing = true
+	var streams []io.Closer
+	if len(r.activeStreams) > 0 {
+		streams = make([]io.Closer, 0, len(r.activeStreams))
+		for _, seq := range slices.Sorted(maps.Keys(r.activeStreams)) {
+			streams = append(streams, r.activeStreams[seq])
+		}
+		r.activeStreams = nil
+	}
+	r.mu.Unlock()
+
+	var errs []error
+	for _, s := range streams {
+		if err := s.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.closed {
-		return nil
-	}
 	r.closed = true
-
-	var errs []error
 	if r.tarWriter != nil {
 		if err := r.tarWriter.Close(); err != nil {
 			errs = append(errs, err)
